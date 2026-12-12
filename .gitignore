@@ -1,0 +1,14 @@
+﻿# Binaries and original-game-derived files: never commit
+*.exe
+*.zip
+*.bak
+*.dll
+*.pkl
+*.pyc
+__pycache__/
+build/
+dist/
+*.spec
+
+# Disassembly of the original game binary (regenerate locally with tools/dump.py)
+tools/full.asm

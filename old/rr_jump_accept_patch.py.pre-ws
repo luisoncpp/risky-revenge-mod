@@ -1,0 +1,218 @@
+"""
+Shantae: Risky's Revenge (Steam, PC) - quality-of-life patches.
+
+1. Jump on the Accept button
+   The Controls menu refuses to let INTERACT (menu "Accept") share a button
+   with JUMP. After this patch CANCEL or INTERACT may share a button with any
+   gameplay action (still not with each other or the d-pad). Then set in
+   Options > Controls:  JUMP = A, INTERACT = A, CANCEL = B.
+
+2. Map button
+   One button opens the inventory straight on the map; press it again to
+   close. Default: RT on a gamepad, M on the keyboard (see --map-button /
+   --map-key). Start / Inventory still opens the item screen as before.
+
+Technical notes: clears the exe's ASLR flag (the game then always loads at
+its normal address, needed for the patch), grows the code section to use
+spare bytes already at its end, and grows .data by a few bytes for one flag.
+
+Usage
+-----
+    python rr_jump_accept_patch.py                    # apply (keeps RiskysRevenge.exe.bak)
+    python rr_jump_accept_patch.py --map-button LT --map-key TAB
+    python rr_jump_accept_patch.py --restore          # put the original exe back
+    python rr_jump_accept_patch.py --exe "D:/path/to/RiskysRevenge.exe"
+"""
+import argparse, hashlib, os, shutil, struct, sys
+
+DEFAULT_EXE = r"E:\SteamLibrary\steamapps\common\RiskysRevenge\executable\RiskysRevenge.exe"
+ORIGINAL_SHA256 = "e64931436ee3ae10316fb70f4bd3dc30c68733451b87c0d917384b73a9aab8f9"
+
+TEXT_VA, TEXT_RAW = 0x401000, 0x400
+ROW_TO_ACTION = 0x6D6C54          # config-menu row -> action id table
+PAD_PRESSED = 0x60                # controller: float per pad button, "pressed"
+KB_PRESSED = 0x280                # controller: byte per virtual-key, "pressed"
+INVENTORY_BIT = 0x800
+BUTTON_MASK_COPY = 0x702A0C
+MAP_FLAG = 0x952AD0               # new byte in .data slack
+
+# Pad button numbering used by the game.
+PAD_BUTTONS = ["UP", "RIGHT", "DOWN", "LEFT", "Y", "B", "A", "X", "LB", "LT",
+               "LS", "RB", "RT", "RS", "START", "BACK"]
+KEYS = {"TAB": 0x09, "SPACE": 0x20, "SHIFT": 0x10, "CTRL": 0x11, "ENTER": 0x0D}
+
+
+def off(va):
+    return va - TEXT_VA + TEXT_RAW
+
+
+def rel32(next_ip, dst):
+    return struct.pack("<i", dst - next_ip)
+
+
+def u32(v):
+    return struct.pack("<I", v)
+
+
+class Asm:
+    """Tiny helper: append bytes, resolve short jumps to labels."""
+    def __init__(self, at):
+        self.at, self.b, self.labels, self.fix = at, bytearray(), {}, []
+
+    def __call__(self, raw):
+        self.b += raw
+        return self
+
+    def label(self, name):
+        self.labels[name] = len(self.b)
+
+    def jshort(self, opcode, name):
+        self.b += bytes([opcode, 0])
+        self.fix.append((len(self.b) - 1, name))
+
+    def jmp(self, dst):
+        self.b += b"\xe9" + rel32(self.at + len(self.b) + 5, dst)
+
+    def call(self, dst):
+        self.b += b"\xe8" + rel32(self.at + len(self.b) + 5, dst)
+
+    def done(self):
+        for pos, name in self.fix:
+            d = self.labels[name] - (pos + 1)
+            assert -128 <= d <= 127
+            self.b[pos] = d & 0xFF
+        return bytes(self.b)
+
+
+# ---------- patch 1: jump / accept sharing in the Controls menu ----------
+def rebind_cave(at, mov_bh_modrm, skip_unbind, do_unbind):
+    # Unbind the clashing action unless exactly one of the two is CANCEL(1)/INTERACT(5).
+    # (x & ~4) == 1 is true only for 1 and 5.
+    a = Asm(at)
+    a(b"\x53")                                         # push ebx
+    a(b"\x8b\x1c\x8d" + u32(ROW_TO_ACTION))            # mov ebx,[ecx*4+table]
+    a(b"\x80\xe3\xfb\x80\xfb\x01\x0f\x94\xc3")         # and bl,0xFB / cmp bl,1 / sete bl
+    a(b"\x88" + bytes([mov_bh_modrm]))                 # mov bh, al|dl (other action)
+    a(b"\x80\xe7\xfb\x80\xff\x01\x0f\x94\xc7")         # and bh,0xFB / cmp bh,1 / sete bh
+    a(b"\x30\xfb\x5b")                                 # xor bl,bh / pop ebx
+    a(b"\x0f\x85" + rel32(at + len(a.b) + 6, skip_unbind))  # jnz keep both
+    a.jmp(do_unbind)
+    return a.done()
+
+
+# ---------- patch 2: map button ----------
+def input_cave(at, pad_btn, vk):
+    # Runs at the end of the per-frame button builder (edx = controller,
+    # esi = 1 pad / 0 keyboard, ecx = new mask, edi = previous mask).
+    a = Asm(at)
+    a(b"\x50\x31\xc0")                                 # push eax / xor eax,eax
+    a(b"\x83\xfe\x01"); a.jshort(0x75, "kb")           # cmp esi,1 / jne kb
+    a(b"\x83\xba" + u32(PAD_PRESSED + pad_btn * 4) + b"\x00")  # cmp dword [edx+pad],0
+    a(b"\x0f\x95\xc0"); a.jshort(0xEB, "store")        # setne al / jmp store
+    a.label("kb")
+    a(b"\x85\xf6"); a.jshort(0x75, "store")            # test esi,esi / jne store
+    a(b"\x80\xba" + u32(KB_PRESSED + vk) + b"\x00")    # cmp byte [edx+key],0
+    a(b"\x0f\x95\xc0")                                 # setne al
+    a.label("store")
+    # The inventory opens a few frames after the press, so the flag is sticky:
+    # set by the map button, cleared by a plain INVENTORY press, used up on open.
+    a(b"\x84\xc0"); a.jshort(0x74, "nohot")            # test al,al / je nohot
+    a(b"\xc6\x05" + u32(MAP_FLAG) + b"\x01")           # mov byte [MAP_FLAG],1
+    a(b"\x81\xc9" + u32(INVENTORY_BIT))                # or ecx,0x800 (also toggles inventory)
+    a(b"\x89\x0d" + u32(BUTTON_MASK_COPY))             # mov [mask copy],ecx
+    a.jshort(0xEB, "out")
+    a.label("nohot")
+    a(b"\xf7\xc1" + u32(INVENTORY_BIT)); a.jshort(0x74, "out")  # plain INVENTORY press?
+    a(b"\xc6\x05" + u32(MAP_FLAG) + b"\x00")           # mov byte [MAP_FLAG],0
+    a.label("out")
+    a(b"\x58")                                         # pop eax
+    a(b"\x8b\xc1\x33\xc7\x23\xc1")                     # original: mov eax,ecx / xor eax,edi / and eax,ecx
+    a.jmp(0x49C9D3)
+    return a.done()
+
+
+def open_cave(at):
+    # Replaces the tail-jump that opens the inventory screen: open it, then
+    # if the map button was the trigger and it's on the item view, switch to map.
+    a = Asm(at)
+    a(b"\x8b\x4f\x10\x5f\x5e\x5b")                     # original: mov ecx,[edi+0x10] / pop edi,esi,ebx
+    a(b"\x51"); a.call(0x488BB0); a(b"\x59")           # push ecx / open inventory / pop ecx
+    a(b"\x80\x3d" + u32(MAP_FLAG) + b"\x00"); a.jshort(0x74, "ret")   # flag set?
+    a(b"\xc6\x05" + u32(MAP_FLAG) + b"\x00")                          # use it up
+    a(b"\x80\xb9\x74\x02\x00\x00\x00"); a.jshort(0x75, "ret")        # on item view (mode 0)?
+    a.jmp(0x48AE10)                                    # toggle to map (returns to our caller)
+    a.label("ret")
+    a(b"\xc3")
+    return a.done()
+
+
+def build_patches(pad_btn, vk):
+    P = []  # (file offset, original bytes, new bytes, description)
+    # headers
+    P.append((0x238, u32(0x26385B), u32(0x263A00), ".text size"))
+    P.append((0x196, struct.pack("<H", 0x8140), struct.pack("<H", 0x8100), "ASLR off"))
+    P.append((0x288, u32(0x28AACC), u32(0x28AB00), ".data size"))
+    # 1: rebinding rules (gamepad + keyboard)
+    P.append((off(0x44413C), bytes.fromhex("833c8d546c6d0001750583f805754e"),
+              b"\xe9" + rel32(0x44413C + 5, 0x664860) + b"\x90" * 10, "rebind pad"))
+    P.append((off(0x664860), b"\0" * 42, rebind_cave(0x664860, 0xC7, 0x444199, 0x44414B), "rebind pad cave"))
+    P.append((off(0x443F3D), bytes.fromhex("833c8d546c6d0001750583fa05754f"),
+              b"\xe9" + rel32(0x443F3D + 5, 0x6648A0) + b"\x90" * 10, "rebind kb"))
+    P.append((off(0x6648A0), b"\0" * 42, rebind_cave(0x6648A0, 0xD7, 0x443F9B, 0x443F4C), "rebind kb cave"))
+    # 2: map button
+    ic = input_cave(0x6648E0, pad_btn, vk)
+    P.append((off(0x49C9CD), bytes.fromhex("8bc133c723c1"),
+              b"\xe9" + rel32(0x49C9CD + 5, 0x6648E0) + b"\x90", "map input hook"))
+    P.append((off(0x6648E0), b"\0" * len(ic), ic, "map input cave"))
+    oc = open_cave(0x664940)
+    P.append((off(0x48FB53), bytes.fromhex("8b4f105f5e5b") + b"\xe9" + rel32(0x48FB5E, 0x488BB0),
+              b"\xe9" + rel32(0x48FB53 + 5, 0x664940) + b"\x90" * 6, "map open hook"))
+    P.append((off(0x664940), b"\0" * len(oc), oc, "map open cave"))
+    assert 0x6648E0 + len(ic) <= 0x664940 and 0x664940 + len(oc) <= 0x664A00
+    return P
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--exe", default=DEFAULT_EXE)
+    ap.add_argument("--restore", action="store_true")
+    ap.add_argument("--map-button", default="RT", choices=PAD_BUTTONS)
+    ap.add_argument("--map-key", default="M", help="a letter/digit, or TAB, SPACE, SHIFT, CTRL, ENTER")
+    a = ap.parse_args()
+    exe, bak = a.exe, a.exe + ".bak"
+
+    if a.restore:
+        if not os.path.exists(bak):
+            sys.exit("No backup found at " + bak)
+        shutil.copy2(bak, exe)
+        print("Restored original exe from", bak)
+        return
+
+    k = a.map_key.upper()
+    vk = KEYS.get(k, ord(k) if len(k) == 1 and k.isalnum() else None)
+    if vk is None:
+        sys.exit("Unsupported --map-key " + a.map_key)
+
+    # Always build from the original so options can be changed by re-running.
+    if os.path.exists(bak):
+        src = bytearray(open(bak, "rb").read())
+    else:
+        src = bytearray(open(exe, "rb").read())
+    if hashlib.sha256(src).hexdigest() != ORIGINAL_SHA256:
+        sys.exit("Original exe not recognised (wrong version, or the .bak isn't the original). Aborting.")
+    if not os.path.exists(bak):
+        shutil.copy2(exe, bak)
+        print("Backup written:", bak)
+
+    for o, old, new, what in build_patches(PAD_BUTTONS.index(a.map_button), vk):
+        assert src[o:o + len(old)] == old, "unexpected bytes for " + what
+        src[o:o + len(new)] = new
+
+    open(exe, "wb").write(src)
+    print("Patched", exe)
+    print("Map button: %s (gamepad) / %s (keyboard)" % (a.map_button, k))
+    print("Controls tip: JUMP = A, INTERACT = A, CANCEL = B.")
+
+
+if __name__ == "__main__":
+    main()
